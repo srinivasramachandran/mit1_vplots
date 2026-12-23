@@ -1,0 +1,294 @@
+---
+title: "Full-range smoothed V-plots and differences: main and supplementary panels"
+output:
+  pdf_document: default
+  html_document: default
+date: "2026-12-08"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r config}
+data_dir <- "."
+out_dir  <- "results_main_supp_vplots"
+
+# All samples available. Order here does not matter; panel order is set below.
+fl <- c(
+  "Untethered"          = "norm.3184.vplot",
+  "Mit1 Tethered"       = "norm.3188.vplot",
+  "Mit1 Tethered 5FOA"  = "norm.3188F.vplot",
+  "Mit1 tethered Clr4d" = "norm.3614.vplot",
+  "Clr4 Tethered"       = "norm.3030.vplot",
+  "Clr4 Tethered epe1d" = "norm.3035.vplot"
+)
+
+# ---- Panels: edit, reorder, or add your own (any name, any samples) ----------
+# Each entry makes one pair of figures: <name>_vplots and <name>_differences.
+panels <- list(
+  vplot1 = c("Untethered","Mit1 Tethered", "Mit1 Tethered 5FOA","Mit1 tethered Clr4d"),  #main
+  vplot2 = c("Untethered", "Clr4 Tethered", "Clr4 Tethered epe1d")                     #supplement
+)
+
+# Differences: by default every sample in a panel minus `diff_ref`.
+diff_ref <- "Untethered"
+
+
+# Optional custom differences for a panel (first minus second). A panel listed
+# here ignores diff_ref. Remove the leading # to use it.
+diff_pairs <- list()
+
+# Region analysed in the ACF figures. Keep identical to x_range / y_range in the ACF Rmd.
+acf_region <- list(x = c(-600, 100), y = c(41, 160))
+
+cfg <- list(
+  sep     = " ",
+  header  = TRUE,
+  x_range = c(-1500, 1500),
+  y_range = c(0, 500),
+  missing_as_zero = TRUE,        # TRUE if positions with no reads are left out of the files
+
+  sigma_x = 3,                   # bp; Gaussian smoothing along position
+  sigma_y = 1.5,                 # bp; Gaussian smoothing along fragment length
+  clip_quantile      = 0.995,    # V-plot colour scale saturates above this quantile
+  diff_clip_quantile = 0.995,    # difference colour limits = +/- this quantile of |difference|
+
+  legend_pos = "bottom",         # "bottom" keeps panel widths identical in the V-plot and difference
+                                 # files (easier to stack); "right" puts a vertical colour bar at the side
+  mark_x   = 0,                  # dotted vertical line (e.g. the TSS); NULL for none
+  box      = acf_region,         # dashed box on the V-plots; NULL for none
+  diff_box = acf_region          # dashed box on the difference plots; NULL for none
+)
+```
+
+```{r libs}
+library(dplyr)
+library(ggplot2)
+dir.create(out_dir, showWarnings = FALSE)
+
+# Differences for each panel
+panel_pairs <- function(name) {
+  if (!is.null(diff_pairs[[name]])) return(diff_pairs[[name]])
+  lapply(setdiff(panels[[name]], diff_ref), function(s) c(s, diff_ref))
+}
+pairs_all <- setNames(lapply(names(panels), panel_pairs), names(panels))
+
+needed <- unique(c(unlist(panels), unlist(pairs_all)))
+unknown <- setdiff(needed, names(fl))
+if (length(unknown)) stop("Not in `fl`: ", paste(unknown, collapse = ", "))
+
+files <- setNames(file.path(data_dir, fl[needed]), needed)
+if (!all(file.exists(files)))
+  stop("Missing files:\n", paste(files[!file.exists(files)], collapse = "\n"))
+```
+
+## Functions
+
+Smoothing is a banded Gaussian convolution along each axis, with weights
+renormalized at the edges and for missing cells. It gives the same result as the
+matrix version in the analysis Rmd, but is much faster for a 3000 x 500 matrix.
+Gaussian smoothing is linear, so differences of smoothed matrices equal smoothed
+differences.
+
+```{r functions}
+load_matrix <- function(file, x_lim, y_lim, cfg) {
+  df <- read.csv(file, sep = cfg$sep, header = cfg$header)[, 1:3]
+  colnames(df) <- c("x", "y", "z")
+  df <- df |>
+    mutate(x = round(x), y = round(y)) |>
+    filter(x >= x_lim[1], x <= x_lim[2], y >= y_lim[1], y <= y_lim[2]) |>
+    group_by(x, y) |>
+    summarise(z = mean(z, na.rm = TRUE), .groups = "drop")
+  xs <- seq(x_lim[1], x_lim[2])
+  ys <- seq(y_lim[1], y_lim[2])
+  M <- matrix(NA_real_, length(ys), length(xs), dimnames = list(ys, xs))
+  M[cbind(match(df$y, ys), match(df$x, xs))] <- df$z
+  if (cfg$missing_as_zero) M[is.na(M)] <- 0
+  M
+}
+
+# Gaussian-weighted sum along columns (zero padding)
+conv_cols <- function(M, sigma) {
+  h <- ceiling(3 * sigma)
+  w <- dnorm(-h:h, sd = sigma)
+  n <- ncol(M)
+  out <- matrix(0, nrow(M), n)
+  for (o in -h:h) {
+    j <- max(1, 1 - o):min(n, n - o)
+    out[, j] <- out[, j] + w[o + h + 1] * M[, j + o]
+  }
+  out
+}
+conv_both <- function(M, sx, sy) t(conv_cols(t(conv_cols(M, sx)), sy))
+
+smooth_fast <- function(M, sx, sy) {
+  ok <- is.finite(M)
+  S <- conv_both(ifelse(ok, M, 0), sx, sy) / conv_both(ok * 1, sx, sy)
+  dimnames(S) <- dimnames(M)
+  S
+}
+
+to_long <- function(S)
+  expand.grid(length = as.numeric(rownames(S)), x = as.numeric(colnames(S))) |>
+  mutate(z = as.vector(S))
+
+save_fig <- function(plot, name, width, height) {
+  ggsave(file.path(out_dir, paste0(name, ".pdf")), plot, width = width, height = height)
+  ggsave(file.path(out_dir, paste0(name, ".png")), plot, width = width, height = height,
+         dpi = 600, bg = "white")
+}
+
+theme_fig <- theme_classic(base_size = 15) +
+  theme(strip.background = element_blank(),
+        strip.text = element_text(face = "bold", hjust = 0),
+        axis.text = element_text(colour = "black"),
+        panel.spacing = unit(0.8, "lines"),
+        legend.key.width = unit(0.3, "cm"),
+        legend.position = cfg$legend_pos)
+
+colourbar <- function() {
+  if (cfg$legend_pos == "bottom") {
+    guides(fill = guide_colourbar(title.position = "left", title.vjust = 0.85,
+                                  barwidth = unit(1.8, "in"), barheight = unit(0.12, "in")))
+  } else {
+    guides(fill = guide_colourbar())
+  }
+}
+
+axes_full <- list(
+  scale_x_continuous(expand = c(0, 0), breaks = seq(-1500, 1500, 500)),
+  scale_y_continuous(expand = c(0, 0), breaks = seq(0, 500, 100)),
+  labs(x = "position (bp)", y = "fragment length (bp)")
+)
+
+# Dotted line at mark_x and dashed box; line/box colours differ by map type
+add_marks <- function(p, box, colour) {
+  if (!is.null(cfg$mark_x))
+    p <- p + geom_vline(xintercept = cfg$mark_x, colour = colour, linetype = "dotted", linewidth = 0.3)
+  if (!is.null(box))
+    p <- p + annotate("rect", xmin = box$x[1], xmax = box$x[2], ymin = box$y[1], ymax = box$y[2],
+                      fill = NA, colour = colour, linewidth = 0.3, linetype = "dashed")
+  p
+}
+```
+
+## Load and smooth
+
+Each sample is loaded and smoothed once, even if it appears in several panels.
+
+```{r load}
+smoothed <- lapply(files, function(f) {
+  smooth_fast(load_matrix(f, cfg$x_range, cfg$y_range, cfg), cfg$sigma_x, cfg$sigma_y)
+})
+
+diffs <- lapply(unique(unlist(lapply(pairs_all, function(p) lapply(p, paste, collapse = " | ")))),
+                function(key) {
+  p <- strsplit(key, " | ", fixed = TRUE)[[1]]
+  smoothed[[p[1]]] - smoothed[[p[2]]]
+})
+names(diffs) <- unique(unlist(lapply(pairs_all, function(p) lapply(p, paste, collapse = " | "))))
+
+# Colour limits shared by every panel in every figure
+shown <- unique(unlist(panels))
+z_max <- as.numeric(quantile(unlist(lapply(smoothed[shown], as.vector)), cfg$clip_quantile))
+z_min <- min(0, min(unlist(lapply(smoothed[shown], min))))
+d_lim <- as.numeric(quantile(abs(unlist(lapply(diffs, as.vector))), cfg$diff_clip_quantile))
+
+cat(sprintf("V-plot colour scale: %.3g to %.3g; difference limits: +/- %.3g\n", z_min, z_max, d_lim))
+```
+
+## V-plots and differences
+
+For each panel: the smoothed V-plots, then the differences. White = no change,
+red = gain, blue = loss. Dotted line = position 0; dashed box = region analysed
+in the ACF figures (`acf_region`).
+
+```{r figures, fig.width=8, fig.height=12}
+for (nm in names(panels)) {
+  # ---- V-plots ----
+  vp <- bind_rows(lapply(panels[[nm]], function(s) mutate(to_long(smoothed[[s]]), sample = s))) |>
+    mutate(sample = factor(sample, levels = panels[[nm]]))
+
+  p_v <- ggplot(vp, aes(x, length, fill = z)) +
+    geom_raster() +
+    facet_wrap(~ sample, ncol = 1) +
+    scale_fill_viridis_c(option = "magma", limits = c(z_min, z_max),
+                         oob = scales::squish, na.value = "grey80") +
+    axes_full + labs(fill = "signal") + colourbar() + theme_fig
+  p_v <- add_marks(p_v, cfg$box, "white")
+  print(p_v)
+  save_fig(p_v, paste0(nm, "_vplots"), 8, 2 * length(panels[[nm]]) + 1)
+
+  # ---- Differences ----
+  pr <- pairs_all[[nm]]
+  if (length(pr) == 0) next
+  labs_d <- sapply(pr, function(p) paste(p[1], "-", p[2]))
+  dv <- bind_rows(lapply(seq_along(pr), function(i)
+    mutate(to_long(diffs[[paste(pr[[i]], collapse = " | ")]]), comparison = labs_d[i]))) |>
+    mutate(comparison = factor(comparison, levels = labs_d))
+
+  p_d <- ggplot(dv, aes(x, length, fill = z)) +
+    geom_raster() +
+    facet_wrap(~ comparison, ncol = 1) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+                         limits = c(-d_lim, d_lim), oob = scales::squish, na.value = "grey80") +
+    axes_full + labs(fill = "difference") + colourbar() + theme_fig
+  p_d <- add_marks(p_d, cfg$diff_box, "grey25")
+  print(p_d)
+  save_fig(p_d, paste0(nm, "_differences"), 8, 2 * length(pr) + 1)
+}
+```
+
+
+## Particle gain in nucleosome populations II-V
+
+```{r pop-gain, fig.width=7, fig.height=5}
+pop_boxes <- data.frame(
+  pop  = c("II", "III", "IV", "V"),
+  xmin = c(-550, -395, -230, -115),
+  xmax = c(-490, -335, -170,  -55),
+  ymin = 40, ymax = 160          # fragment lengths (bp); widen to include sub-nucleosomal if wanted
+)
+
+box_sum <- function(S, b)
+  sapply(seq_len(nrow(b)), function(i) {
+    r <- as.numeric(rownames(S)) >= b$ymin[i] & as.numeric(rownames(S)) <= b$ymax[i]
+    c <- as.numeric(colnames(S)) >= b$xmin[i] & as.numeric(colnames(S)) <= b$xmax[i]
+    sum(S[r, c, drop = FALSE])
+  })
+
+# every comparison used in any panel, once
+cmp <- unique(do.call(rbind, lapply(names(pairs_all), function(nm)
+  do.call(rbind, lapply(pairs_all[[nm]], function(p) data.frame(panel = nm, sample = p[1], ref = p[2]))))))
+
+pop_gain <- do.call(rbind, lapply(seq_len(nrow(cmp)), function(i) {
+  ref_sum <- box_sum(smoothed[[cmp$ref[i]]], pop_boxes)
+  gain    <- (box_sum(smoothed[[cmp$sample[i]]], pop_boxes) - ref_sum)*100/ref_sum
+  data.frame(panel = cmp$panel[i], sample = cmp$sample[i], ref = cmp$ref[i],
+             pop = pop_boxes$pop, gain = gain, ref_signal = ref_sum, pct_of_ref = 100 * gain / ref_sum)
+}))
+write.csv(pop_gain, file.path(out_dir, "population_gain.csv"), row.names = FALSE)
+print(pop_gain, digits = 3)
+
+pop_cols <- c("Untethered" = "#6B6B6B", "Mit1 Tethered" = "#009E73", "Mit1 Tethered 5FOA" = "#E69F00",
+              "Mit1 tethered Clr4d" = "#CC79A7", "Clr4 Tethered" = "#D55E00", "Clr4 Tethered epe1d" = "#0072B2")
+
+for (nm in unique(pop_gain$panel)) {
+  d <- pop_gain |> filter(panel == nm) |>
+    mutate(pop = factor(pop, levels = pop_boxes$pop), sample = factor(sample, levels = unique(sample)))
+  p <- ggplot(d, aes(pop, gain, fill = sample)) +
+    geom_hline(yintercept = 0, linewidth = 0.3) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+    scale_fill_manual(values = pop_cols, name = NULL) +
+    labs(x = "Population", y = "% Change (summed signal)") +
+    theme_fig + theme(legend.position = "bottom")
+  print(p)
+  save_fig(p, paste0(nm, "_population_gain"), 7, 5)
+}
+```
+
+
+```{r session}
+sessionInfo()
+```
